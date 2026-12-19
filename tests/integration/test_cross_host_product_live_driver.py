@@ -204,7 +204,15 @@ def test_managed_mcp_terminates_on_startup_failure_without_pipe_deadlock(monkeyp
         events.append("spawn")
         return Child()
 
-    monkeypatch.setattr(driver.subprocess, "Popen", spawn)
+    from tests.integration import cross_host_product_mcp_job as job
+
+    monkeypatch.setattr(
+        driver, "launch_managed_mcp", lambda argv, **kwargs: job._OfflineProcess(
+            spawn(
+                argv, stdout=driver.subprocess.DEVNULL, stderr=driver.subprocess.DEVNULL, **kwargs
+            )
+        )
+    )
     with pytest.raises(ValueError, match="LIVE_MCP_START_TIMEOUT"):
         with driver.ManagedMcpProcess(
             tmp_path, case_id="case-1", head="a" * 40, timeout_seconds=0.01, check_head=lambda: None
