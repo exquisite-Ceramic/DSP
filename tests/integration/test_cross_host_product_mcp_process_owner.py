@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,8 +14,20 @@ from tests.integration.cross_host_product_mcp_process_owner import (
     _windows_process_info,
     assert_managed_mcp_alive,
     resolve_managed_mcp_identity,
-    terminate_managed_mcp_tree,
 )
+
+
+@pytest.fixture(autouse=True)
+def _offline_windows_argv(monkeypatch):
+    if os.name != "nt":
+        from tests.integration import cross_host_product_mcp_process_owner as owner
+
+        # The native parser itself is exercised on Windows, not claimed by Linux CI.
+        monkeypatch.setattr(
+            owner,
+            "_command_line_argv",
+            lambda value: [arg.strip('"') for arg in shlex.split(value, posix=False)],
+        )
 
 
 def _records(directory: Path) -> dict:
@@ -21,7 +35,7 @@ def _records(directory: Path) -> dict:
 
     command = (
         '"C:\\Python311\\python.exe" -m '
-        'tests.integration.cross_host_product_live_composition '
+        "tests.integration.cross_host_product_live_composition "
         f'"{directory}"'
     )
     return {
@@ -30,7 +44,7 @@ def _records(directory: Path) -> dict:
             "parent_pid": 99,
             "name": "python.exe",
             "command_line": '"E:\\venv\\Scripts\\python.exe" -m '
-            'tests.integration.cross_host_product_live_composition '
+            "tests.integration.cross_host_product_live_composition "
             f'"{directory}"',
             "created_at": "2026-10-11T06:31:00.0000000Z",
         },
@@ -51,9 +65,7 @@ def _records(directory: Path) -> dict:
     }
 
 
-def test_launcher_pid_differs_from_real_interpreter_and_liveness_is_os_bound(
-    monkeypatch, tmp_path
-):
+def test_launcher_pid_differs_from_real_interpreter_and_liveness_is_os_bound(monkeypatch, tmp_path):
     """合法子解释器通过；相同 PID 被另一进程复用时存活校验必须失败。"""
 
     from tests.integration import cross_host_product_mcp_process_owner as owner
@@ -92,14 +104,11 @@ def test_unrelated_or_forged_ready_pid_is_rejected(monkeypatch, tmp_path, case):
             rows[claimed] = dict(
                 rows[claimed],
                 command_line=(
-                    "python.exe -m "
-                    "tests.integration.cross_host_product_live_composition OTHER-CASE"
+                    "python.exe -m tests.integration.cross_host_product_live_composition OTHER-CASE"
                 ),
             )
         elif case == "older":
-            rows[claimed] = dict(
-                rows[claimed], created_at="2026-10-11T06:29:00.0000000Z"
-            )
+            rows[claimed] = dict(rows[claimed], created_at="2026-10-11T06:29:00.0000000Z")
         elif case == "missing":
             rows.pop(claimed)
     monkeypatch.setattr(owner, "_windows_process_info", rows.get)
@@ -144,65 +153,22 @@ def test_process_query_reads_windows_os_not_ready_file(monkeypatch):
     assert len(seen) == 1
 
 
-def test_cleanup_kills_launcher_tree_then_orphaned_validated_interpreter(
-    monkeypatch, tmp_path
-):
-    """launcher 进程树清理遗漏子进程时，按原 OS 身份补杀实际解释器。"""
-
+def test_case_argument_requires_exact_normalized_directory(tmp_path):
     from tests.integration import cross_host_product_mcp_process_owner as owner
 
-    rows = _records(tmp_path)
-    monkeypatch.setattr(owner, "_windows_process_info", rows.get)
-    verified = resolve_managed_mcp_identity(21272, 28884, tmp_path)
-    monkeypatch.setattr(owner, "_running_windows", lambda: True)
-    killed = []
-
-    def run(argv, **_kwargs):
-        """模拟 Windows taskkill：第一步仅杀 launcher，第二步才清走孤儿进程。"""
-
-        killed.append(argv)
-        if argv[3] == "28884":
-            rows.pop(28884)
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(owner.subprocess, "run", run)
-    terminate_managed_mcp_tree(
-        SimpleNamespace(pid=21272, poll=lambda: None), verified
+    directory = tmp_path / "case with spaces"
+    directory.mkdir()
+    command = _records(directory)[28884]["command_line"]
+    assert owner._is_reviewed_mcp_command(command, directory)
+    assert not owner._is_reviewed_mcp_command(
+        _records(directory.with_name("case with spaces backup"))[28884]["command_line"],
+        directory,
     )
-    assert killed == [
-        ["taskkill.exe", "/F", "/PID", "21272", "/T"],
-        ["taskkill.exe", "/F", "/PID", "28884"],
-    ]
+    assert not owner._is_reviewed_mcp_command(command + ' "extra"', directory)
+    assert not owner._is_reviewed_mcp_command("", directory)
 
 
-def test_cleanup_never_kills_reused_unrelated_interpreter_pid(monkeypatch, tmp_path):
-    """身份漂移后只能清理本次 launcher，不能杀死复用 PID 的外部解释器。"""
-
-    from tests.integration import cross_host_product_mcp_process_owner as owner
-
-    rows = _records(tmp_path)
-    monkeypatch.setattr(owner, "_windows_process_info", rows.get)
-    verified = resolve_managed_mcp_identity(21272, 28884, tmp_path)
-    rows[28884] = dict(rows[28884], created_at="2026-10-11T06:35:00.0000000Z")
-    monkeypatch.setattr(owner, "_running_windows", lambda: True)
-    killed = []
-
-    def run(argv, **_kwargs):
-        """保留实际执行 PID 以审计清理不能越界。"""
-
-        killed.append(argv)
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(owner.subprocess, "run", run)
-    terminate_managed_mcp_tree(
-        SimpleNamespace(pid=21272, poll=lambda: None), verified
-    )
-    assert killed == [["taskkill.exe", "/F", "/PID", "21272", "/T"]]
-
-
-def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
-    monkeypatch, tmp_path
-):
+def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(monkeypatch, tmp_path):
     """driver 的 readiness、监听端口、存活检查及退出都使用真实解释器 PID。"""
 
     from tests.integration import cross_host_product_live_driver as driver
@@ -231,17 +197,9 @@ def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
 
             return 0 if self.stopped else None
 
-        def terminate(self):
-            """记录启动器兜底停止动作。"""
-
+        def close(self):
             self.stopped = True
-            events.append("terminate_launcher")
-
-        def wait(self, timeout):
-            """记录清理过程已回收 launcher。"""
-
-            events.append("wait_launcher")
-            return 0
+            events.append("cleanup_job")
 
     launcher = Launcher()
     identity = ManagedMcpOsIdentity(
@@ -252,7 +210,7 @@ def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
         server_parent_pid=21272,
         server_command_line="python.exe -m reviewed.module",
     )
-    monkeypatch.setattr(driver.subprocess, "Popen", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(driver, "launch_managed_mcp", lambda *args, **kwargs: launcher)
     monkeypatch.setattr(driver, "validate_python_source_manifest", lambda _: None)
     monkeypatch.setattr(
         driver,
@@ -265,11 +223,6 @@ def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
         driver,
         "assert_managed_mcp_alive",
         lambda identity, directory: events.append(("live", identity.server_pid)),
-    )
-    monkeypatch.setattr(
-        driver,
-        "terminate_managed_mcp_tree",
-        lambda process, identity: events.append(("cleanup", identity.server_pid)),
     )
     monkeypatch.setattr(
         driver,
@@ -299,9 +252,7 @@ def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
         async def list_tools(self):
             """返回窄测试工具集合，不建立真实 MCP 连接。"""
 
-            return SimpleNamespace(
-                tools=[SimpleNamespace(name="product.wall_thickness.get")]
-            )
+            return SimpleNamespace(tools=[SimpleNamespace(name="product.wall_thickness.get")])
 
     monkeypatch.setattr(mcp, "Client", lambda url: Client())
     with driver.ManagedMcpProcess(
@@ -315,13 +266,11 @@ def test_managed_driver_uses_child_pid_for_readiness_listener_and_exit(
         assert managed.server_identity.server_pid == 28884
     assert ("resolve", 21272, 28884) in events
     assert events.count(("listener", 28884)) == 2
-    assert ("cleanup", 28884) in events
+    assert "cleanup_job" in events
     assert ("listener", 21272) not in events
 
 
-def test_managed_driver_rejects_unrelated_ready_and_cleans_up(
-    monkeypatch, tmp_path
-):
+def test_managed_driver_rejects_unrelated_ready_and_cleans_up(monkeypatch, tmp_path):
     """case/head 全部正确也不得放行无关 readiness PID，失败必须进入清理。"""
 
     from tests.integration import cross_host_product_live_driver as driver
@@ -349,18 +298,10 @@ def test_managed_driver_rejects_unrelated_ready_and_cleans_up(
 
             return None
 
-        def terminate(self):
-            """记录兜底终止。"""
+        def close(self):
+            events.append("cleanup_job")
 
-            events.append("terminate")
-
-        def wait(self, timeout):
-            """记录子进程已回收。"""
-
-            events.append("wait")
-            return 0
-
-    monkeypatch.setattr(driver.subprocess, "Popen", lambda *args, **kwargs: Launcher())
+    monkeypatch.setattr(driver, "launch_managed_mcp", lambda *args, **kwargs: Launcher())
 
     def reject_os_identity(*args):
         """模拟 Windows OS 查询证明 ready PID 与本次 launcher 无关。"""
@@ -368,14 +309,24 @@ def test_managed_driver_rejects_unrelated_ready_and_cleans_up(
         raise ValueError("LIVE_MCP_PROVENANCE_INVALID")
 
     monkeypatch.setattr(driver, "resolve_managed_mcp_identity", reject_os_identity)
-    monkeypatch.setattr(
-        driver,
-        "terminate_managed_mcp_tree",
-        lambda process, identity: events.append("cleanup_tree"),
-    )
     with pytest.raises(ValueError, match="LIVE_MCP_PROVENANCE_INVALID"):
         with driver.ManagedMcpProcess(
             tmp_path, case_id="case-1", head="a" * 40, check_head=lambda: None
         ):
             raise AssertionError("伪造 readiness 不得进入 MCP 交互")
-    assert events == ["cleanup_tree", "terminate", "wait"]
+    assert events == ["cleanup_job"]
+
+
+def test_launcher_exit_before_readiness_closes_job(monkeypatch, tmp_path):
+    from tests.integration import cross_host_product_live_driver as driver
+
+    closed = []
+    launcher = SimpleNamespace(pid=21272, poll=lambda: 1, close=lambda: closed.append(True))
+    monkeypatch.setattr(driver, "launch_managed_mcp", lambda *args, **kwargs: launcher)
+
+    with pytest.raises(ValueError, match="LIVE_MCP_PROCESS_FAILED"):
+        with driver.ManagedMcpProcess(
+            tmp_path, case_id="case-1", head="a" * 40, check_head=lambda: None
+        ):
+            pytest.fail("launching process exited before readiness")
+    assert closed == [True]

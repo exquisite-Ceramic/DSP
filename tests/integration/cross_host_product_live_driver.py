@@ -28,10 +28,10 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from .cross_host_product_mcp_job import launch_managed_mcp
 from .cross_host_product_mcp_process_owner import (
     assert_managed_mcp_alive,
     resolve_managed_mcp_identity,
-    terminate_managed_mcp_tree,
 )
 from .cross_host_product_v2_manual_resume import (
     ExplicitHumanDecisionV2,
@@ -483,17 +483,15 @@ class ManagedMcpProcess:
         # stdout/stderr 均不使用 PIPE；Windows MCP 日志不会填满缓冲区导致死锁。
         environment = dict(os.environ)
         environment["PYTHONPATH"] = os.pathsep.join(worktree_source_paths())
-        self.process = subprocess.Popen(
+        self.process = launch_managed_mcp(
             [
                 sys.executable,
                 "-m",
                 "tests.integration.cross_host_product_live_composition",
-                str(self.directory),
+                str(self.directory.resolve()),
             ],
             cwd=ROOT,
             env=environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
         try:
             deadline = time.monotonic() + self.timeout_seconds
@@ -540,19 +538,8 @@ class ManagedMcpProcess:
         assert_managed_mcp_alive(self.server_identity, self.directory)
 
     def __exit__(self, *args):
-        if self.process is None:
-            return
-        try:
-            # 仅杀 launcher 可能遗留实际 MCP 解释器；Windows 必须清理进程树。
-            terminate_managed_mcp_tree(self.process, self.server_identity)
-        finally:
-            if self.process.poll() is None:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.process.kill()
-                    self.process.wait(timeout=10)
+        if self.process is not None:
+            self.process.close()
 
 
 def pipe_pid(locator: str, host_kind: str) -> int:

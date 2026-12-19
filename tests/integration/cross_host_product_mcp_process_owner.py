@@ -7,8 +7,8 @@ Windows venv 的 python.exe 可能是启动器，而实际监听 MCP 的解释�
 from __future__ import annotations
 
 import json
+import ntpath
 import os
-import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -94,15 +94,38 @@ def _checked_record(value: dict | None, pid: int) -> dict:
     return value
 
 
-def _is_reviewed_mcp_command(command_line: str, directory: Path) -> bool:
-    """OS 命令行必须明确运行本次固定 MCP 模块与本次 case 目录。"""
+def _command_line_argv(command_line: str) -> list[str]:
+    """Use the operating system's Windows quoting rules, not substring matching."""
 
-    return bool(
-        re.search(
-            r"(?:^|\s)-m\s+" + re.escape(_MCP_MODULE) + r"(?=\s|$)",
-            command_line,
-        )
-        and str(Path(directory).resolve()).casefold() in command_line.casefold()
+    from ctypes import POINTER, WinDLL, byref, c_int, get_last_error
+    from ctypes.wintypes import HLOCAL, LPCWSTR, LPWSTR
+
+    parse = WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+    parse.argtypes = (LPCWSTR, POINTER(c_int))
+    parse.restype = POINTER(LPWSTR)
+    release = WinDLL("kernel32", use_last_error=True).LocalFree
+    release.argtypes = (HLOCAL,)
+    release.restype = HLOCAL
+    count = c_int()
+    result = parse(command_line, byref(count))
+    if not result:
+        raise ValueError(f"LIVE_MCP_PROVENANCE_INVALID: cannot parse argv ({get_last_error()})")
+    try:
+        return [result[index] for index in range(count.value)]
+    finally:
+        release(result)
+
+
+def _is_reviewed_mcp_command(command_line: str, directory: Path) -> bool:
+    """Match the actual module and the one absolute case argument in the launch contract."""
+
+    if not command_line or "\0" in command_line:
+        return False
+    argv = _command_line_argv(command_line)
+    if len(argv) != 4 or argv[1:3] != ["-m", _MCP_MODULE] or not ntpath.isabs(argv[3]):
+        return False
+    return ntpath.normcase(ntpath.normpath(argv[3])) == ntpath.normcase(
+        ntpath.normpath(str(directory.resolve()))
     )
 
 
@@ -146,43 +169,3 @@ def assert_managed_mcp_alive(identity: ManagedMcpOsIdentity, directory: Path) ->
     )
     if current != identity:
         raise ValueError("LIVE_MCP_PROVENANCE_INVALID: managed process identity drifted")
-
-
-def terminate_managed_mcp_tree(
-    process: subprocess.Popen, identity: ManagedMcpOsIdentity | None
-) -> None:
-    """清理本次 launcher 进程树，并在需要时额外清理仍有原始 OS 身份的解释器。"""
-
-    if not _running_windows():
-        return
-
-    def taskkill(pid: int, *, tree: bool) -> None:
-        """使用 Windows 自带工具终止本次 PID（可选同时终止后代）。"""
-
-        arguments = ["taskkill.exe", "/F", "/PID", str(pid)]
-        if tree:
-            arguments.append("/T")
-        try:
-            subprocess.run(
-                arguments, capture_output=True, timeout=20, check=False
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            # 后续仍检查子进程状态，并由调用方执行 launcher 的 terminate/kill 兜底。
-            pass
-
-    # Popen handle 仍存活才能认为 launcher PID 尚未被 OS 复用。
-    if process.poll() is None:
-        taskkill(process.pid, tree=True)
-    if identity is None:
-        return
-    # 被启动器留在后台的实际解释器只允许在原始 OS 身份仍精确一致时终止。
-    server = _windows_process_info(identity.server_pid)
-    if server is not None and (
-        server.get("created_at") == identity.server_created_at
-        and server.get("parent_pid") == identity.server_parent_pid
-        and server.get("command_line") == identity.server_command_line
-    ):
-        taskkill(identity.server_pid, tree=False)
-    remaining = _windows_process_info(identity.server_pid)
-    if remaining is not None and remaining.get("created_at") == identity.server_created_at:
-        raise RuntimeError("LIVE_MCP_CLEANUP_FAILED: validated interpreter still running")
